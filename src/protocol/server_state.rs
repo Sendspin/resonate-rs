@@ -284,7 +284,7 @@ pub fn current_track_progress_ms(metadata: &MetadataState, now_server_micros: i6
         / 1_000_000;
     let calculated = i128::from(progress.track_progress) + elapsed_ms;
     let clamped = if progress.track_duration != 0 {
-        calculated.clamp(0, i128::from(progress.track_duration))
+        calculated.min(i128::from(progress.track_duration)).max(0)
     } else {
         calculated.max(0)
     };
@@ -510,6 +510,12 @@ mod tests {
         assert!(promoted.metadata.is_some());
         assert!(promoted.color.is_some());
         assert_eq!(scheduler.next_deadline_micros(), None);
+    }
+
+    #[test]
+    fn progress_negative_duration_follows_spec_min_then_max() {
+        let metadata = meta_with_progress(0, 10, -1, 1000);
+        assert_eq!(current_track_progress_ms(&metadata, 1000), Some(0));
     }
 
     #[test]

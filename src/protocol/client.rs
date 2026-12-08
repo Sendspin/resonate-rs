@@ -1609,9 +1609,133 @@ impl Router {
         log::debug!("Message router: WebSocket stream ended");
     }
 
+    fn prepare_server_message(
+        &self,
+        message: &mut serde_json::Value,
+    ) -> Result<bool, &'static str> {
+        use crate::protocol::messages::{Activity, PlayerStateCommand};
+        use serde_json::Value;
+
+        fn outside(value: &Value, min: f64, max: f64) -> bool {
+            value.as_number().is_some_and(|number| {
+                number.as_f64().map_or_else(
+                    || number.to_string().starts_with('-') || max.is_finite(),
+                    |n| n < min || n > max,
+                )
+            })
+        }
+
+        let (kind, roles): (_, &[(&str, &str)]) = match message["type"].as_str() {
+            Some("server/state") => (
+                "server/state",
+                &[
+                    ("metadata", "metadata@v1"),
+                    ("controller", "controller@v1"),
+                    ("color", "color@v1"),
+                ],
+            ),
+            Some("server/command") => ("server/command", &[("player", PLAYER_V1)]),
+            Some("stream/start") => ("stream/start", &[("player", PLAYER_V1)]),
+            _ => return Ok(true),
+        };
+        let Some(payload) = message.get_mut("payload").and_then(Value::as_object_mut) else {
+            return Ok(true);
+        };
+        let activation = self.activation.borrow();
+        for &(key, role) in roles {
+            if !activation.is_active(role)
+                || (kind == "stream/start" && !activation.activities.contains(&Activity::Playback))
+            {
+                payload.remove(key);
+            }
+        }
+        match kind {
+            "server/state" => {
+                if let Some(metadata) = payload.get("metadata") {
+                    for field in ["title", "artist", "album_artist", "album", "artwork_url"] {
+                        let limit = if field == "artwork_url" { 2048 } else { 255 };
+                        if metadata[field].as_str().is_some_and(|s| s.len() > limit) {
+                            return Err(field);
+                        }
+                    }
+                    if outside(&metadata["track"], 1.0, f64::INFINITY) {
+                        return Err("metadata.track");
+                    }
+                }
+                if payload
+                    .get("controller")
+                    .is_some_and(|c| outside(&c["volume"], 0.0, 100.0))
+                {
+                    return Err("controller.volume");
+                }
+                if let Some(color) = payload.get("color") {
+                    for field in [
+                        "background_dark",
+                        "background_light",
+                        "primary",
+                        "accent",
+                        "on_dark",
+                        "on_light",
+                    ] {
+                        if color[field].as_array().is_some_and(|rgb| {
+                            rgb.len() != 3 || rgb.iter().any(|v| outside(v, 0.0, 255.0))
+                        }) {
+                            return Err(field);
+                        }
+                    }
+                }
+            }
+            "server/command" => {
+                if let Some(player) = payload.get("player") {
+                    let required = match player["command"].as_str() {
+                        Some("volume") => PlayerStateCommand::Volume,
+                        Some("mute") => PlayerStateCommand::Mute,
+                        Some("set_output_delay") => PlayerStateCommand::SetOutputDelay,
+                        _ => return Ok(true),
+                    };
+                    if !self.sinks.supports_player_command(required) {
+                        return Ok(false);
+                    }
+                    if outside(&player["volume"], 0.0, 100.0) {
+                        return Err("player.volume");
+                    }
+                    if outside(&player["output_delay_ms"], 0.0, 5000.0) {
+                        return Err("player.output_delay_ms");
+                    }
+                }
+            }
+            "stream/start" => {
+                if let Some(player) = payload.get("player") {
+                    let max = if player["codec"] == "opus" { 2.0 } else { 8.0 };
+                    if outside(&player["channels"], 1.0, max) {
+                        return Err("player.channels");
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(true)
+    }
+
     /// Handle one JSON message. Returns `false` when the connection is closing.
     fn handle_json(&mut self, json: &[u8], arrival: i64) -> bool {
-        let msg = match serde_json::from_slice::<Message>(json) {
+        let mut value = match serde_json::from_slice::<serde_json::Value>(json) {
+            Ok(value) => value,
+            Err(e) => {
+                log::warn!("Failed to parse message: {e}");
+                return true;
+            }
+        };
+        match self.prepare_server_message(&mut value) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(field) => {
+                log::warn!("Closing the connection: out-of-range server field {field}");
+                self.sender.close();
+                return false;
+            }
+        }
+        let msg = match serde_json::from_value::<Message>(value) {
             Ok(msg) => msg,
             Err(e) => {
                 log::warn!(

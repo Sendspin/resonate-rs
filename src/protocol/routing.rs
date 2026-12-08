@@ -123,6 +123,10 @@ impl ReceiveSinks {
         )
     }
 
+    pub(crate) fn supports_player_command(&self, command: PlayerStateCommand) -> bool {
+        self.reported.lock().supported_commands.contains(&command)
+    }
+
     pub(crate) fn close(&self) {
         self.player.close();
         self.artwork.close();

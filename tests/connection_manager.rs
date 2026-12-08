@@ -160,12 +160,26 @@ async fn expect_channels_close(conn: &mut sendspin::ManagedConnection) {
 async fn manager_role_session_handoff_and_displacement_fences_audio() {
     let (url, mut mgr) = manager(None).await;
     let mut peer_a = connect_peer(&url, "server-a", vec![]).await;
-    let conn_a = timeout(Duration::from_secs(5), mgr.next_connection())
+    let mut conn_a = timeout(Duration::from_secs(5), mgr.next_connection())
         .await
         .unwrap()
         .unwrap();
     let output_a = ManagerOutput::default();
     let mut session_a = conn_a.player.attach(output_a.clone());
+    peer_a
+        .writer
+        .send(WsMessage::Text(
+            serde_json::json!({"type": "server/activate", "payload": {"activities": ["playback"]}})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), conn_a.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerActivate(_))
+    ));
     peer_a
         .writer
         .send(WsMessage::Text(

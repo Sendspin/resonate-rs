@@ -2088,3 +2088,514 @@ async fn test_player_state_follows_player_activation() {
         .unwrap();
     assert_eq!(next_state().await.player.and_then(|p| p.volume), Some(40));
 }
+
+async fn assert_server_range_case(
+    message: serde_json::Value,
+    closes: bool,
+    commands: bool,
+    active_roles: Option<Vec<String>>,
+    playback: bool,
+) {
+    let expected_start = if playback
+        && active_roles
+            .as_ref()
+            .is_none_or(|roles| roles.iter().any(|role| role == "player@v1"))
+    {
+        match serde_json::from_value::<Message>(message.clone()) {
+            Ok(Message::StreamStart(start)) => start.player,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut expected = message.clone();
+    if expected["type"] == "server/state" {
+        if let Some(roles) = &active_roles {
+            for key in ["metadata", "controller", "color"] {
+                if !roles.contains(&format!("{key}@v1")) {
+                    expected["payload"].as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+    }
+    let expected = match serde_json::from_value::<Message>(expected) {
+        Ok(Message::ServerState(state)) => Some(state),
+        _ => None,
+    };
+    let (url, mut observed, server_tx, server) = start_server(active_roles).await;
+    let mut support = player_support();
+    for channels in [1, 8] {
+        support.supported_formats.push(AudioFormatSpec {
+            codec: "pcm".into(),
+            channels,
+            sample_rate: 48_000,
+            bit_depth: 16,
+        });
+    }
+    support.supported_formats.push(AudioFormatSpec {
+        codec: "opus".into(),
+        channels: 1,
+        sample_rate: 48_000,
+        bit_depth: 16,
+    });
+    let client = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("Server ranges".into())
+        .metadata()
+        .controller()
+        .color()
+        .player_v1_support(support)
+        .initial_player_state(PlayerState {
+            volume: Some(50),
+            muted: Some(false),
+            supported_commands: if commands {
+                vec![
+                    PlayerStateCommand::Volume,
+                    PlayerStateCommand::Mute,
+                    PlayerStateCommand::SetOutputDelay,
+                ]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        })
+        .build()
+        .connect(url)
+        .await
+        .unwrap();
+    let _ = next_client_state(&mut observed).await;
+    let mut conn = client.split();
+    let mut session = conn.player.attach_empty::<TestOutput>();
+    let controls = session.controls();
+    let initial = controls.borrow().clone();
+    if !playback {
+        server_tx
+            .send(
+                serde_json::json!({"type": "server/activate",
+            "payload": {"activities": []}})
+                .to_string()
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerActivate(_))
+        ));
+    }
+    server_tx.send(message.to_string().into()).unwrap();
+    if closes {
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("out-of-range server value must close the connection")
+            .unwrap();
+        assert!(
+            conn.messages.recv().await.is_none(),
+            "invalid message was dispatched: {message}"
+        );
+        assert_eq!(
+            *controls.borrow(),
+            initial,
+            "invalid control mutated applied state: {message}"
+        );
+        assert!(
+            observed.try_recv().is_err(),
+            "invalid control produced a client/state report: {message}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), session.recv())
+                .await
+                .unwrap()
+                .is_none(),
+            "invalid stream configuration was dispatched: {message}"
+        );
+    } else {
+        server_tx
+            .send(
+                serde_json::json!({"type": "server/state", "payload": {}})
+                    .to_string()
+                    .into(),
+            )
+            .unwrap();
+        let mut received_state = None;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match conn
+                    .messages
+                    .recv()
+                    .await
+                    .expect("connection unexpectedly closed")
+                {
+                    Message::ServerState(state)
+                        if state.metadata.is_none()
+                            && state.color.is_none()
+                            && state.controller.is_none() =>
+                    {
+                        break
+                    }
+                    Message::ServerState(state) => received_state = Some(state),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("connection must remain usable");
+        if let Some(expected) = expected {
+            let received = received_state.expect("valid state was not dispatched");
+            assert_eq!(received.metadata, expected.metadata);
+            assert_eq!(received.controller, expected.controller);
+            assert_eq!(received.color, expected.color);
+        }
+        if let Some(expected_start) = expected_start {
+            let event = tokio::time::timeout(Duration::from_secs(2), session.recv())
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(PlayerEvent::Start(config)) if config == expected_start));
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn rc2_server_numeric_ranges_close_before_deserialization_or_dispatch() {
+    for (command, field, boundary) in [
+        ("volume", "volume", 100),
+        ("set_output_delay", "output_delay_ms", 5000),
+    ] {
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(boundary + 1),
+            serde_json::json!(65536),
+            serde_json::from_str("18446744073709551616").unwrap(),
+            serde_json::from_str("1e400").unwrap(),
+            serde_json::from_str("-1e400").unwrap(),
+        ] {
+            assert_server_range_case(
+                serde_json::json!({"type": "server/command", "payload": {
+                "player": {"command": command, field: value}}}),
+                true,
+                true,
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+    for volume in [
+        serde_json::json!(-1),
+        serde_json::json!(101),
+        serde_json::json!(256),
+        serde_json::from_str("18446744073709551616").unwrap(),
+        serde_json::from_str("1e400").unwrap(),
+        serde_json::from_str("-1e400").unwrap(),
+    ] {
+        assert_server_range_case(
+            serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 0, "title": "must not be dispatched"},
+            "controller": {"supported_commands": [], "volume": volume, "muted": false,
+                "repeat": "off", "shuffle": false}}}),
+            true,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+    for channels in [
+        serde_json::json!(-1),
+        serde_json::json!(0),
+        serde_json::json!(9),
+        serde_json::json!(256),
+        serde_json::from_str("18446744073709551616").unwrap(),
+        serde_json::from_str("1e400").unwrap(),
+        serde_json::from_str("-1e400").unwrap(),
+    ] {
+        assert_server_range_case(
+            serde_json::json!({"type": "stream/start", "payload": {
+            "server_transmitted": 0, "player": {"codec": "pcm", "channels": channels,
+                "sample_rate": 48000, "bit_depth": 16}}}),
+            true,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+    assert_server_range_case(
+        serde_json::json!({"type": "stream/start", "payload": {
+        "server_transmitted": 0, "player": {"codec": "opus", "channels": 3,
+            "sample_rate": 48000, "bit_depth": 16}}}),
+        true,
+        true,
+        None,
+        true,
+    )
+    .await;
+    for track in [0, -1] {
+        assert_server_range_case(
+            serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 0, "track": track}}}),
+            true,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rc2_server_text_and_color_limits_close_connection() {
+    for (field, limit) in [
+        ("title", 255),
+        ("artist", 255),
+        ("album_artist", 255),
+        ("album", 255),
+        ("artwork_url", 2048),
+    ] {
+        for text in ["a".repeat(limit + 1), "é".repeat(limit / 2 + 1)] {
+            assert_server_range_case(
+                serde_json::json!({"type": "server/state", "payload": {
+                "metadata": {"timestamp": 0, field: text}}}),
+                true,
+                true,
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+    for field in [
+        "background_dark",
+        "background_light",
+        "primary",
+        "accent",
+        "on_dark",
+        "on_light",
+    ] {
+        for rgb in [
+            serde_json::json!([-1, 0, 0]),
+            serde_json::json!([0, 256, 0]),
+            serde_json::json!([0, 0, 18446744073709551615_u64]),
+            serde_json::json!([0, 0]),
+            serde_json::json!([0, 0, 0, 0]),
+        ] {
+            assert_server_range_case(
+                serde_json::json!({"type": "server/state", "payload": {
+                "color": {"timestamp": 0, field: rgb}}}),
+                true,
+                true,
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn rc2_server_valid_boundaries_and_ignore_exceptions_stay_connected() {
+    for volume in [0, 100] {
+        assert_server_range_case(
+            serde_json::json!({"type": "server/command", "payload": {
+            "player": {"command": "volume", "volume": volume}}}),
+            false,
+            true,
+            None,
+            true,
+        )
+        .await;
+        assert_server_range_case(
+            serde_json::json!({"type": "server/state", "payload": {
+            "controller": {"supported_commands": [], "volume": volume, "muted": false,
+                "repeat": "off", "shuffle": false}}}),
+            false,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+    for delay in [0, 5000] {
+        assert_server_range_case(
+            serde_json::json!({"type": "server/command", "payload": {
+            "player": {"command": "set_output_delay", "output_delay_ms": delay}}}),
+            false,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+    assert_server_range_case(
+        serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "track": 1, "title": "é".repeat(127) + "a",
+            "artist": "a".repeat(255), "album_artist": "a".repeat(255), "album": "a".repeat(255),
+            "artwork_url": "é".repeat(1024)},
+        "color": {"timestamp": 0, "primary": [0, 255, 0]}}}),
+        false,
+        true,
+        None,
+        true,
+    )
+    .await;
+    for channels in [1, 8] {
+        assert_server_range_case(
+            serde_json::json!({"type": "stream/start", "payload": {
+            "server_transmitted": 0, "player": {"codec": "pcm", "channels": channels,
+                "sample_rate": 48000, "bit_depth": 16}}}),
+            false,
+            true,
+            None,
+            true,
+        )
+        .await;
+    }
+    for command in ["volume", "set_output_delay", "future_command"] {
+        assert_server_range_case(
+            serde_json::json!({"type": "server/command", "payload": {
+            "player": {"command": command, "volume": -1, "output_delay_ms": 999999}}}),
+            false,
+            false,
+            None,
+            true,
+        )
+        .await;
+    }
+    assert_server_range_case(
+        serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 0, "track": 0, "title": "a".repeat(256)},
+            "controller": {"supported_commands": [], "volume": 100, "muted": false,
+                "repeat": "off", "shuffle": false},
+            "color": {"primary": [-1, 0, 0]}}}),
+        false,
+        true,
+        Some(vec!["controller@v1".into()]),
+        true,
+    )
+    .await;
+    assert_server_range_case(
+        serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 0, "year": 0, "progress": {
+                "track_progress": -1, "track_duration": -1, "playback_speed": -1000}}}}),
+        false,
+        true,
+        None,
+        true,
+    )
+    .await;
+    assert_server_range_case(
+        serde_json::json!({"type": "server/command", "payload": {
+            "player": {"command": "future_command", "volume": serde_json::from_str::<serde_json::Value>("1e400").unwrap()}}}),
+        false, true, None, true,
+    ).await;
+    let inactive = Some(vec!["metadata@v1".into()]);
+    assert_server_range_case(
+        serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "active role"},
+        "controller": {"volume": -1}, "color": {"primary": [-1, 256, 0]}}}),
+        false,
+        true,
+        inactive.clone(),
+        true,
+    )
+    .await;
+    assert_server_range_case(
+        serde_json::json!({"type": "server/command", "payload": {
+        "player": {"command": "volume", "volume": -1}}}),
+        false,
+        true,
+        inactive.clone(),
+        true,
+    )
+    .await;
+    let start = serde_json::json!({"type": "stream/start", "payload": {
+        "server_transmitted": 0, "player": {"channels": -1}}});
+    assert_server_range_case(start.clone(), false, true, inactive, true).await;
+    assert_server_range_case(start, false, true, None, false).await;
+    for message in [
+        serde_json::json!({"type": "future/message", "payload": {"volume": -1}}),
+        serde_json::json!({"type": "server/state", "payload": {"metadata": {"timestamp": "bad"}}}),
+    ] {
+        assert_server_range_case(message, false, true, None, true).await;
+    }
+}
+
+#[tokio::test]
+async fn rc2_range_validation_follows_written_capability_changes() {
+    let (url, mut observed, server_tx, server) = start_server(None).await;
+    let client = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("Range capabilities".into())
+        .player_v1_support(player_support())
+        .initial_player_state(PlayerState {
+            volume: Some(50),
+            supported_commands: vec![PlayerStateCommand::Volume],
+            ..Default::default()
+        })
+        .build()
+        .connect(url)
+        .await
+        .unwrap();
+    let _ = next_client_state(&mut observed).await;
+    let mut conn = client.split();
+    let session = conn.player.attach_empty::<TestOutput>();
+    let controls = session.controls();
+    for supported in [false, true] {
+        conn.sender
+            .set_player_state(PlayerStateUpdate {
+                supported_commands: Some(if supported {
+                    vec![PlayerStateCommand::Volume]
+                } else {
+                    vec![]
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let state = next_client_state(&mut observed).await;
+        assert_eq!(
+            state
+                .player
+                .unwrap()
+                .supported_commands
+                .contains(&PlayerStateCommand::Volume),
+            supported
+        );
+        server_tx
+            .send(
+                serde_json::json!({"type": "server/command", "payload": {
+            "player": {"command": "volume", "volume": 101}}})
+                .to_string()
+                .into(),
+            )
+            .unwrap();
+        if !supported {
+            server_tx
+                .send(
+                    serde_json::json!({"type": "server/state", "payload": {}})
+                        .to_string()
+                        .into(),
+                )
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !matches!(
+                    conn.messages.recv().await.expect("must stay connected"),
+                    Message::ServerState(_)
+                ) {}
+            })
+            .await
+            .unwrap();
+            assert_eq!(controls.borrow().volume, 50);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(controls.borrow().volume, 50);
+    assert!(observed.try_recv().is_err());
+}
