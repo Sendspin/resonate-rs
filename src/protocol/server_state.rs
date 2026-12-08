@@ -142,8 +142,10 @@ impl<T: ServerTimestamped> ScheduledRoleState<T> {
 }
 
 /// Which roles a `server/state` ingest touched.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ServerStateEffects {
+    #[doc = "Previously pending snapshots promoted before this message was ingested."]
+    pub promoted: PromotedStates,
     /// How the metadata object was classified, if present.
     pub metadata: Option<IngestOutcome>,
     /// How the color object was classified, if present.
@@ -153,7 +155,7 @@ pub struct ServerStateEffects {
 }
 
 /// Scheduled updates promoted by [`ServerStateScheduler::advance`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PromotedStates {
     /// The newly applied metadata state, if its pending update came due.
     pub metadata: Option<MetadataState>,
@@ -199,13 +201,17 @@ impl ServerStateScheduler {
     ///
     /// `to_local_micros` and `now_local_micros` behave as in
     /// [`ScheduledRoleState::ingest`].
+    #[doc = "Due snapshots are promoted first and returned in effects.promoted, before this message applies."]
     pub fn ingest(
         &mut self,
         state: ServerState,
         to_local_micros: impl Fn(i64) -> i64,
         now_local_micros: i64,
     ) -> ServerStateEffects {
-        let mut effects = ServerStateEffects::default();
+        let mut effects = ServerStateEffects {
+            promoted: self.advance(now_local_micros),
+            ..ServerStateEffects::default()
+        };
         if let Some(metadata) = state.metadata {
             effects.metadata = Some(self.metadata.ingest(
                 metadata,
@@ -229,6 +235,32 @@ impl ServerStateScheduler {
             metadata: self.metadata.advance(now_local_micros),
             color: self.color.advance(now_local_micros),
         }
+    }
+
+    #[doc = "Earliest local deadline across the independent pending roles, if any."]
+    pub fn next_deadline_micros(&self) -> Option<i64> {
+        self.metadata
+            .pending()
+            .into_iter()
+            .map(|p| p.at_local_micros)
+            .chain(self.color.pending().map(|p| p.at_local_micros))
+            .min()
+    }
+
+    #[doc = "Refresh pending deadlines from retained server timestamps, then promote due states."]
+    #[doc = "Call before ingest after an estimate change; already-current states are never rescheduled."]
+    pub fn retranslate_pending(
+        &mut self,
+        to_local_micros: impl Fn(i64) -> i64,
+        now_local_micros: i64,
+    ) -> PromotedStates {
+        if let Some(pending) = self.metadata.pending.as_mut() {
+            pending.at_local_micros = to_local_micros(pending.at_server_micros);
+        }
+        if let Some(pending) = self.color.pending.as_mut() {
+            pending.at_local_micros = to_local_micros(pending.at_server_micros);
+        }
+        self.advance(now_local_micros)
     }
 
     /// Drop all role state — used on reconnect or role deactivation.
@@ -455,6 +487,108 @@ mod tests {
         assert!(scheduler.color.current().unwrap().primary.is_none());
         assert!(scheduler.controller().unwrap().seek_max_ms.is_none());
         assert_eq!(scheduler.controller().unwrap().volume, 30);
+    }
+
+    #[test]
+    fn first_clock_estimate_can_make_both_pending_roles_due() {
+        let mut clock = crate::sync::ClockSync::default();
+        let mut scheduler = ServerStateScheduler::new();
+        scheduler.ingest(
+            ServerState {
+                metadata: Some(meta(1_100, "next")),
+                color: Some(color(1_120)),
+                controller: None,
+            },
+            |t| clock.server_to_client_best_estimate_micros(t),
+            100,
+        );
+        assert_eq!(scheduler.next_deadline_micros(), Some(1_100));
+        assert!(clock.update(100, 1_110, 1_110, 120));
+        assert!(!clock.is_synchronized());
+        let promoted =
+            scheduler.retranslate_pending(|t| clock.server_to_client_best_estimate_micros(t), 120);
+        assert!(promoted.metadata.is_some());
+        assert!(promoted.color.is_some());
+        assert_eq!(scheduler.next_deadline_micros(), None);
+    }
+
+    #[test]
+    fn progress_arithmetic_is_bounded_at_timestamp_extremes() {
+        let metadata = meta_with_progress(i64::MIN, i64::MAX, 0, i32::MAX);
+        assert_eq!(
+            current_track_progress_ms(&metadata, i64::MAX),
+            Some(i64::MAX)
+        );
+        let metadata = meta_with_progress(i64::MAX, 0, i64::MAX, i32::MAX);
+        assert_eq!(current_track_progress_ms(&metadata, i64::MIN), Some(0));
+    }
+
+    #[test]
+    fn deadlines_retranslate_independently_and_never_reapply_current() {
+        let mut scheduler = ServerStateScheduler::new();
+        scheduler.ingest(
+            ServerState {
+                metadata: Some(meta(200, "next")),
+                color: Some(color(300)),
+                controller: None,
+            },
+            |t| t,
+            100,
+        );
+        assert_eq!(scheduler.next_deadline_micros(), Some(200));
+        assert!(!scheduler.retranslate_pending(|t| t + 100, 100).any());
+        assert_eq!(scheduler.next_deadline_micros(), Some(300));
+        let promoted = scheduler.retranslate_pending(|t| t - 50, 150);
+        assert!(promoted.metadata.is_some());
+        assert!(promoted.color.is_none());
+        assert_eq!(scheduler.color.pending().unwrap().at_server_micros, 300);
+        assert_eq!(scheduler.next_deadline_micros(), Some(250));
+        assert!(!scheduler.retranslate_pending(|t| t + 500, 150).any());
+        assert_eq!(
+            scheduler.metadata.current().unwrap().title.as_deref(),
+            Some("next")
+        );
+        assert!(scheduler.metadata.pending().is_none());
+        assert!(scheduler.advance(800).color.is_some());
+        assert_eq!(scheduler.next_deadline_micros(), None);
+        assert!(!scheduler.retranslate_pending(|t| t, 900).any());
+    }
+
+    #[test]
+    fn overdue_states_promote_before_new_future_or_cancel_snapshot() {
+        for (timestamp, now) in [(100, 200), (400, 200), (400, 250)] {
+            let mut scheduler = ServerStateScheduler::new();
+            scheduler.ingest(
+                ServerState {
+                    metadata: Some(meta(200, "due")),
+                    color: Some(color(200)),
+                    controller: None,
+                },
+                |t| t,
+                100,
+            );
+            let effects = scheduler.ingest(
+                ServerState {
+                    metadata: Some(meta(timestamp, "new")),
+                    ..empty_state()
+                },
+                |t| t,
+                now,
+            );
+            assert_eq!(
+                effects.promoted.metadata.unwrap().title.as_deref(),
+                Some("due")
+            );
+            assert!(effects.promoted.color.is_some());
+            assert_eq!(
+                scheduler.metadata.current().unwrap().title.as_deref(),
+                Some(if timestamp > 200 { "due" } else { "new" })
+            );
+            assert_eq!(
+                scheduler.next_deadline_micros(),
+                if timestamp > 200 { Some(400) } else { None }
+            );
+        }
     }
 
     #[test]

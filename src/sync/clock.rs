@@ -242,6 +242,12 @@ impl ClockSync {
         self.rtt_micros
     }
 
+    #[doc = "Convert server time for state scheduling using the current estimate, even before synchronization."]
+    #[doc = "Before any accepted sample the initial zero-offset estimate is used. Not an audio-readiness gate."]
+    pub fn server_to_client_best_estimate_micros(&self, server_micros: i64) -> i64 {
+        self.filter.compute_client_time(server_micros)
+    }
+
     /// Convert server loop microseconds to client clock microseconds
     pub fn server_to_client_micros(&self, server_micros: i64) -> Option<i64> {
         if !self.filter.is_synchronized() {
@@ -357,6 +363,22 @@ mod tests {
             f.p_od,
             f.use_drift,
         )
+    }
+
+    #[test]
+    fn state_conversion_uses_bootstrap_and_refined_estimates_without_audio_gate() {
+        let mut sync = ClockSync::default();
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 5_000);
+        assert_eq!(sync.server_to_client_micros(5_000), None);
+        assert!(sync.update(100, 1_110, 1_110, 120));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 4_000);
+        assert!(!sync.is_synchronized());
+        assert_eq!(sync.server_to_client_micros(5_000), None);
+        assert!(sync.update(200, 2_210, 2_210, 220));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 3_000);
+        assert_eq!(sync.server_to_client_micros(5_000), Some(3_000));
+        assert!(!sync.update(200, 9_210, 9_210, 220));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 3_000);
     }
 
     #[test]
