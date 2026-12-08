@@ -24,3 +24,4 @@ pub use client::{Connection, ConnectionGuard, Controller, WsSender};
 pub use listener::ProtocolListener;
 pub use manager::{should_switch, ConnectionManager, ManagedConnection, ManagerConfig};
 pub use messages::Message;
+pub use server_state::AppliedServerState;

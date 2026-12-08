@@ -15,6 +15,7 @@ use crate::protocol::noise::{
     self, Decryptor, Encryptor, Identity, PskCategory, Session, HANDSHAKE_TIMEOUT,
     MESSAGE_TYPE_JSON,
 };
+use crate::protocol::server_state::{AppliedServerState, ServerStateScheduler};
 use crate::roles::{ArtworkReceiver, VisualizerReceiver};
 use crate::sync::clock::max_error;
 use crate::sync::raw_clock::Clock;
@@ -165,7 +166,10 @@ where
 /// Drop role receivers the application does not consume to disable delivery and
 /// avoid unread buffering; retain `guard` until shutdown.
 pub struct Connection {
+    #[doc = "Applied role snapshots. Raw server/state messages may describe future state instead."]
+    pub server_state: watch::Receiver<AppliedServerState>,
     /// Protocol messages from the server
+    #[doc = "Raw server/state receipt is not application; use server_state for scheduled snapshots."]
     pub messages: UnboundedReceiver<Message>,
     /// Player stream receiver. Attach it with [`PlayerReceiver::attach`] to an output
     /// to consume ordered events.
@@ -1062,6 +1066,7 @@ async fn time_sync(
 
 /// WebSocket client for Sendspin protocol
 pub struct ProtocolClient {
+    server_state: watch::Receiver<AppliedServerState>,
     out_tx: UnboundedSender<WriteCommand>,
     player: PlayerReceiver,
     artwork: ArtworkReceiver,
@@ -1316,7 +1321,11 @@ impl ProtocolClient {
         ));
         let (synced_tx, synced_rx) = oneshot::channel();
         let (time_reply_tx, time_reply_rx) = unbounded_channel();
+        let (applied_tx, applied_rx) = watch::channel(AppliedServerState::default());
         let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied: applied_tx,
+            clock_sync: Arc::clone(&clock_sync),
             decryptor,
             sinks,
             time_replies: time_reply_tx,
@@ -1377,6 +1386,7 @@ impl ProtocolClient {
         }
 
         Ok(Self {
+            server_state: applied_rx,
             out_tx,
             player,
             artwork,
@@ -1449,6 +1459,12 @@ impl ProtocolClient {
         &self.first_activation
     }
 
+    #[doc = "Subscribe to library-applied snapshots, not raw (possibly future-dated) server/state messages."]
+    #[doc = "The watch resets to empty and closes on connection termination; reconnects use a fresh watch."]
+    pub fn server_state(&self) -> watch::Receiver<AppliedServerState> {
+        self.server_state.clone()
+    }
+
     /// Split into separate receivers for concurrent processing.
     ///
     /// This allows using `tokio::select!` to process messages and binary
@@ -1468,6 +1484,7 @@ impl ProtocolClient {
             activation: self.activation,
         };
         Connection {
+            server_state: self.server_state,
             messages: self.message_rx,
             player: self.player,
             artwork: self.artwork,
@@ -1486,6 +1503,9 @@ impl ProtocolClient {
 /// Reads the server's messages, decrypting them and applying protocol state
 /// before handing them to the role sinks.
 struct Router {
+    scheduler: ServerStateScheduler,
+    applied: watch::Sender<AppliedServerState>,
+    clock_sync: Arc<Mutex<ClockSync>>,
     decryptor: Decryptor,
     sinks: crate::protocol::routing::ReceiveSinks,
     time_replies: UnboundedSender<(ServerTime, i64)>,
@@ -1497,7 +1517,39 @@ struct Router {
     sender: WsSender,
 }
 
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.applied.send_replace(AppliedServerState::default());
+        self.sinks.close();
+    }
+}
+
 impl Router {
+    fn publish_state(&self) {
+        let applied = self.scheduler.applied();
+        self.applied.send_if_modified(|current| {
+            if *current == applied {
+                return false;
+            }
+            *current = applied;
+            true
+        });
+    }
+
+    fn refresh_state(&mut self) {
+        let now = self.clock.now_micros();
+        let promoted = {
+            let sync = self.clock_sync.lock();
+            self.scheduler.retranslate_pending(
+                |timestamp| sync.server_to_client_best_estimate_micros(timestamp),
+                now,
+            )
+        };
+        if promoted.any() {
+            self.publish_state();
+        }
+    }
+
     async fn run<S>(mut self, mut read: SplitStream<WebSocketStream<S>>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1505,7 +1557,30 @@ impl Router {
         let mut audio_chunk_count = 0u64;
         let mut visualizer_chunk_count = 0u64;
 
-        while let Some(msg) = read.next().await {
+        let mut estimates = self.clock_sync.lock().subscribe_estimates();
+        loop {
+            self.refresh_state();
+            let delay =
+                self.scheduler.next_deadline_micros().map(|deadline| {
+                    Duration::from_micros(
+                        deadline.saturating_sub(self.clock.now_micros()).max(0) as u64
+                    )
+                });
+            let msg = tokio::select! {
+                update = estimates.changed() => {
+                    if update.is_err() {
+                        estimates = self.clock_sync.lock().subscribe_estimates();
+                    }
+                    continue;
+                }
+                () = async {
+                    match delay {
+                        Some(delay) => tokio::time::sleep(delay).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => continue,
+                msg = read.next() => match msg { Some(msg) => msg, None => break },
+            };
             let data = match msg {
                 Ok(WsMessage::Binary(data)) => data,
                 Ok(WsMessage::Text(_)) => {
@@ -1762,6 +1837,18 @@ impl Router {
                 // consumer reacting to this stream/start or stream/end sees
                 // current state.
                 match &msg {
+                    Message::ServerState(state) => {
+                        self.refresh_state();
+                        {
+                            let sync = self.clock_sync.lock();
+                            self.scheduler.ingest(
+                                state.clone(),
+                                |timestamp| sync.server_to_client_best_estimate_micros(timestamp),
+                                self.clock.now_micros(),
+                            );
+                        }
+                        self.publish_state();
+                    }
                     Message::StreamStart(start) => self.stream_state.note_stream_start(start),
                     Message::StreamEnd(end) => self.stream_state.note_stream_end(end),
                     _ => {}
@@ -1815,6 +1902,8 @@ impl Router {
         }
         let player_added = next.is_active(PLAYER_V1) && !current.is_active(PLAYER_V1);
         let artwork_added = next.is_active(ARTWORK_V1) && !current.is_active(ARTWORK_V1);
+        self.scheduler.retain_active(&next);
+        self.publish_state();
         self.activation.send_replace(next.clone());
         if artwork_added {
             let _ = self.sender.tx.send(WriteCommand::ReportArtwork);
@@ -1886,6 +1975,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_retranslates_on_first_clock_estimate_with_idle_socket() {
+        let (left, right) = duplex(8192);
+        let mut server = WebSocketStream::from_raw_socket(left, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(right, Role::Client, None).await;
+        let (_, read) = client.split();
+        let (sinks, player, artwork, visualizer, mut messages) =
+            crate::protocol::routing::ReceiveSinks::channel(
+                AppliedControls {
+                    volume: 50,
+                    muted: false,
+                    output_delay_ms: 0,
+                },
+                Default::default(),
+            );
+        let controls = player.controls();
+        drop((player, artwork, visualizer));
+        let (mut encryptor, decryptor) = noise::test_session_pair();
+        let raw = Arc::new(FakeClock::new(1_000));
+        let clock: Arc<dyn Clock> = raw.clone();
+        let clock_sync = Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock))));
+        let (applied, mut state) = watch::channel(AppliedServerState::default());
+        let stream_state = Arc::new(StreamState::default());
+        let (tx, _rx) = unbounded_channel();
+        let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied,
+            clock_sync: Arc::clone(&clock_sync),
+            decryptor,
+            sinks,
+            time_replies: unbounded_channel().0,
+            clock,
+            stream_state: Arc::clone(&stream_state),
+            activation: watch::channel(ServerActivate {
+                activities: vec![],
+                active_roles: Some(vec!["metadata@v1".into(), "color@v1".into()]),
+            })
+            .0,
+            psk_category: PskCategory::Sentinel,
+            unpaired_access: true,
+            sender: WsSender {
+                tx,
+                reporter: None,
+                controls,
+                stream_state,
+                retained_state: Arc::new(Mutex::new(ClientState::default())),
+                player_formats: Arc::new(Vec::new()),
+            },
+        };
+        let task = tokio::spawn(router.run(read));
+        let message: Message =
+            serde_json::from_value(serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 1_000_000, "title": "scheduled"},
+            "color": {"timestamp": 1_000_000, "primary": [1, 2, 3]}}}))
+            .unwrap();
+        for frame in encryptor.seal_json(&message).unwrap() {
+            server.send(WsMessage::Binary(frame.into())).await.unwrap();
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+        assert_eq!(*state.borrow(), AppliedServerState::default());
+        assert!(clock_sync.lock().update(900, 1_000_910, 1_000_910, 920));
+        assert!(!clock_sync.lock().is_synchronized());
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.borrow().metadata.as_ref().unwrap().title.as_deref(),
+            Some("scheduled")
+        );
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([1, 2, 3])
+        );
+        let message: Message =
+            serde_json::from_value(serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 1_001_500},
+            "color": {"timestamp": 1_002_500, "primary": [4, 5, 6]}}}))
+            .unwrap();
+        for frame in encryptor.seal_json(&message).unwrap() {
+            server.send(WsMessage::Binary(frame.into())).await.unwrap();
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+        raw.0.store(2_000, Ordering::Relaxed);
+        assert!(clock_sync.lock().update(1_900, 1_001_910, 1_001_910, 1_920));
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.borrow().metadata.as_ref().unwrap().title.is_none());
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([1, 2, 3])
+        );
+        raw.0.store(3_000, Ordering::Relaxed);
+        assert!(clock_sync.lock().update(2_900, 1_002_910, 1_002_910, 2_920));
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([4, 5, 6])
+        );
+        server.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*state.borrow(), AppliedServerState::default());
+    }
+
+    #[tokio::test]
     async fn router_consumes_server_time_after_all_endpoints_are_dropped() {
         let (left, right) = duplex(4096);
         let mut server = WebSocketStream::from_raw_socket(left, Role::Server, None).await;
@@ -1911,6 +2122,9 @@ mod tests {
         let stream_state = Arc::new(StreamState::default());
         let (tx, _) = unbounded_channel();
         let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied: watch::channel(AppliedServerState::default()).0,
+            clock_sync: Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock)))),
             decryptor,
             sinks,
             time_replies: time_reply_tx,

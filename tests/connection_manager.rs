@@ -584,3 +584,111 @@ async fn test_stalled_handshake_is_reaped_and_frees_slot() {
 
     drop(stalled);
 }
+
+async fn connect_metadata_peer(url: &str, name: &str, activities: Vec<Activity>) -> Peer {
+    let (ws, _) = connect_async(url).await.unwrap();
+    let (mut server, _) = TestServer::handshake_as(ws, name).await;
+    server
+        .activate_with(activities, vec!["metadata@v1".into()])
+        .await;
+    let (msg_tx, messages) = tokio::sync::mpsc::unbounded_channel();
+    let (writer, out_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(server.serve(msg_tx, out_rx));
+    Peer { messages, writer }
+}
+
+#[tokio::test]
+async fn managed_applied_state_is_fresh_after_displacement() {
+    let listener = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("Managed state".into())
+        .metadata()
+        .build()
+        .listen("127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut manager = ConnectionManager::new(listener);
+    let url = format!("ws://{}", manager.local_addr().unwrap());
+    let mut first = connect_metadata_peer(&url, "state-first", vec![]).await;
+    let mut old = timeout(Duration::from_secs(2), manager.next_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(old.messages);
+    first
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "first"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(2), old.server_state.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old.server_state
+            .borrow_and_update()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("first")
+    );
+    let now = old.clock_sync.lock().clock().now_micros();
+    first
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": now + 300_000, "title": "must not leak"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    let second = connect_metadata_peer(&url, "state-second", vec![Activity::Playback]).await;
+    assert_eq!(
+        expect_goodbye(&mut first).await,
+        GoodbyeReason::AnotherServer
+    );
+    let mut new = timeout(Duration::from_secs(2), manager.next_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*new.server_state.borrow(), Default::default());
+    second
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "second"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(2), new.server_state.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while old.server_state.changed().await.is_ok() {
+            old.server_state.borrow_and_update();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*old.server_state.borrow(), Default::default());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        new.server_state
+            .borrow()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("second")
+    );
+}

@@ -158,6 +158,7 @@ pub enum SyncQuality {
 
 /// Clock synchronization state
 pub struct ClockSync {
+    estimate_updates: tokio::sync::watch::Sender<()>,
     /// Last known RTT in microseconds
     rtt_micros: Option<i64>,
     /// When we computed this (for staleness detection)
@@ -182,11 +183,16 @@ impl ClockSync {
     /// Create a new clock synchronization instance with the given clock.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            estimate_updates: tokio::sync::watch::channel(()).0,
             rtt_micros: None,
             last_update: None,
             filter: TimeFilter::new(),
             clock,
         }
+    }
+
+    pub(crate) fn subscribe_estimates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.estimate_updates.subscribe()
     }
 
     /// Get a clone of the underlying clock.
@@ -218,6 +224,7 @@ impl ClockSync {
             );
             return false;
         }
+        self.estimate_updates.send_replace(());
         self.rtt_micros = Some(rtt);
         self.last_update = Some(Instant::now());
         log::trace!(

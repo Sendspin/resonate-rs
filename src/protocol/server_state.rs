@@ -3,6 +3,19 @@
 
 use crate::protocol::messages::{ColorState, ControllerState, MetadataState, ServerState};
 
+#[doc = "Latest library-applied role snapshots, independent of raw message consumption."]
+#[doc = "Future updates are excluded until due. Role removal clears that role; termination resets all roles and closes the watch."]
+#[doc = "Watches retain only the latest snapshot: slow subscribers may miss intermediate snapshots."]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AppliedServerState {
+    #[doc = "Currently applied metadata snapshot."]
+    pub metadata: Option<MetadataState>,
+    #[doc = "Currently applied color snapshot."]
+    pub color: Option<ColorState>,
+    #[doc = "Currently applied controller snapshot (always immediate)."]
+    pub controller: Option<ControllerState>,
+}
+
 /// A role object whose translated timestamp is still in the future.
 ///
 /// The server cancels a scheduled update by resending the current state with
@@ -187,6 +200,28 @@ pub struct ServerStateScheduler {
 }
 
 impl ServerStateScheduler {
+    #[doc = "Clone the currently applied role snapshots, excluding pending updates."]
+    pub fn applied(&self) -> AppliedServerState {
+        AppliedServerState {
+            metadata: self.metadata.current().cloned(),
+            color: self.color.current().cloned(),
+            controller: self.controller.clone(),
+        }
+    }
+
+    #[doc = "Clear current and pending state for roles absent from the active role set."]
+    pub(crate) fn retain_active(&mut self, activation: &crate::protocol::messages::ServerActivate) {
+        if !activation.is_active("metadata@v1") {
+            self.metadata.clear();
+        }
+        if !activation.is_active("color@v1") {
+            self.color.clear();
+        }
+        if !activation.is_active("controller@v1") {
+            self.controller = None;
+        }
+    }
+
     /// Create an empty scheduler.
     pub fn new() -> Self {
         Self::default()

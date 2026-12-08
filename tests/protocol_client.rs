@@ -2599,3 +2599,323 @@ async fn rc2_range_validation_follows_written_capability_changes() {
     assert_eq!(controls.borrow().volume, 50);
     assert!(observed.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn applied_server_state_promotes_without_raw_consumer_and_resets_on_close() {
+    let (url, mut observed, server_tx, server) = start_server(None).await;
+    let client = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("Applied state".into())
+        .metadata()
+        .controller()
+        .color()
+        .build()
+        .connect(url)
+        .await
+        .unwrap();
+    let mut applied = client.server_state();
+    let clock = client.clock_sync();
+    let conn = client.split();
+    let _ = next_client_state(&mut observed).await;
+    drop(conn.messages);
+    let now = clock.lock().clock().now_micros();
+    server_tx.send(serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "current"},
+        "controller": {"supported_commands": [], "volume": 25, "muted": false, "repeat": "off", "shuffle": false},
+        "color": {"timestamp": 0, "primary": [1, 2, 3]}}}).to_string().into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), applied.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        applied
+            .borrow_and_update()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("current")
+    );
+    server_tx
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": now + 300_000},
+        "color": {"timestamp": now + 600_000, "primary": [4, 5, 6]}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            applied.changed().await.unwrap();
+            let state = applied.borrow_and_update().clone();
+            if state.metadata.as_ref().is_some_and(|m| m.title.is_none()) {
+                assert_eq!(state.controller.unwrap().volume, 25);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if applied.borrow_and_update().color.as_ref().unwrap().primary == Some([4, 5, 6]) {
+                break;
+            }
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(conn.guard);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while applied.changed().await.is_ok() {
+            applied.borrow_and_update();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*applied.borrow(), Default::default());
+    server.abort();
+}
+
+#[tokio::test]
+async fn applied_state_precedes_raw_and_role_removal_cancels_pending() {
+    let (url, mut observed, server_tx, server) = start_server(None).await;
+    let client = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("State cancellation".into())
+        .metadata()
+        .controller()
+        .color()
+        .build()
+        .connect(url)
+        .await
+        .unwrap();
+    let mut conn = client.split();
+    let _ = next_client_state(&mut observed).await;
+    server_tx.send(serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "current"},
+        "controller": {"supported_commands": [], "volume": 25, "muted": false, "repeat": "off", "shuffle": false},
+        "color": {"timestamp": 0, "primary": [1, 2, 3]}}}).to_string().into()).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerState(_))
+    ));
+    assert_eq!(
+        conn.server_state
+            .borrow()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("current")
+    );
+    let now = conn.clock_sync.lock().clock().now_micros();
+    server_tx
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": now + 600_000, "title": "cancelled"},
+        "color": {"timestamp": now + 600_000, "primary": [4, 5, 6]}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerState(_))
+    ));
+    assert_eq!(
+        conn.server_state
+            .borrow()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("current")
+    );
+    server_tx
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "controller": {"supported_commands": [], "volume": 33, "muted": false,
+            "repeat": "off", "shuffle": false}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerState(_))
+    ));
+    assert_eq!(
+        conn.server_state
+            .borrow()
+            .controller
+            .as_ref()
+            .unwrap()
+            .volume,
+        33
+    );
+    server_tx
+        .send(
+            serde_json::json!({"type": "server/activate", "payload": {
+        "activities": [], "active_roles": ["color@v1", "controller@v1"]}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerActivate(_))
+    ));
+    assert!(conn.server_state.borrow().metadata.is_none());
+    assert_eq!(
+        conn.server_state
+            .borrow()
+            .controller
+            .as_ref()
+            .unwrap()
+            .volume,
+        33
+    );
+    server_tx
+        .send(
+            serde_json::json!({"type": "server/activate", "payload": {
+        "activities": [], "active_roles": ["metadata@v1", "color@v1", "controller@v1"]}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerActivate(_))
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if conn
+                .server_state
+                .borrow_and_update()
+                .color
+                .as_ref()
+                .unwrap()
+                .primary
+                == Some([4, 5, 6])
+            {
+                break;
+            }
+            conn.server_state.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(conn.server_state.borrow().metadata.is_none());
+    conn.guard
+        .disconnect(GoodbyeReason::Shutdown)
+        .await
+        .unwrap();
+    assert_eq!(*conn.server_state.borrow(), Default::default());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn applied_state_future_replacement_and_immediate_cancel_survive_idle_timer() {
+    let (url, mut observed, server_tx, server) = start_server(None).await;
+    let client = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("State replacement".into())
+        .metadata()
+        .build()
+        .connect(url)
+        .await
+        .unwrap();
+    let mut conn = client.split();
+    let _ = next_client_state(&mut observed).await;
+    let now = conn.clock_sync.lock().clock().now_micros();
+    for (timestamp, title) in [
+        (now + 400_000, "superseded"),
+        (now + 200_000, "replacement"),
+    ] {
+        server_tx
+            .send(
+                serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": timestamp, "title": title}}})
+                .to_string()
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(2), conn.server_state.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        conn.server_state
+            .borrow_and_update()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("replacement")
+    );
+    let now = conn.clock_sync.lock().clock().now_micros();
+    for metadata in [
+        serde_json::json!({"timestamp": now + 200_000, "title": "cancelled"}),
+        serde_json::json!({"timestamp": 0}),
+    ] {
+        server_tx
+            .send(
+                serde_json::json!({"type": "server/state", "payload": {"metadata": metadata}})
+                    .to_string()
+                    .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), conn.messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+    }
+    conn.server_state.borrow_and_update();
+    assert!(conn
+        .server_state
+        .borrow()
+        .metadata
+        .as_ref()
+        .unwrap()
+        .title
+        .is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), conn.server_state.changed())
+            .await
+            .is_err()
+    );
+    conn.guard
+        .disconnect(GoodbyeReason::Shutdown)
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
