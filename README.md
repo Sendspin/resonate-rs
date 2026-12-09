@@ -109,6 +109,54 @@ Player output timing and the format preference are application-owned:
 - `set_player_format`/`clear_player_format` express a codec preference in
   `client/state`; `set_player_state` reports other player fields.
 
+## Applied server state
+
+Use `ProtocolClient::server_state()`, `Connection.server_state`, or
+`ManagedConnection.server_state` to display the library's applied metadata,
+color, and controller snapshots. Enable the roles you need on the builder;
+only roles activated by the server have state.
+
+Metadata and color take effect at their own server-clock timestamps, using
+the current clock estimate without waiting for audio synchronization. A future
+snapshot replaces that role's pending update; a past or present snapshot
+applies immediately and cancels the pending update. Controller snapshots apply
+immediately. An omitted role preserves its current and pending state, while
+omitted optional fields inside an applied role snapshot clear those fields.
+
+The watch holds the latest applied snapshots, not a lossless event stream.
+Read the initial value too, and clone a borrowed snapshot before awaiting or
+performing work that could block the receiver. Treat `None` as cleared state:
+role removal clears that role, and connection termination resets all roles to
+empty before closing the watch. A reconnect or managed-connection replacement
+has a fresh watch.
+
+```rust,no_run
+async fn display_metadata(connection: sendspin::protocol::Connection) {
+    let mut applied = connection.server_state;
+    let _guard = connection.guard;
+    drop(connection.messages);
+    drop(connection.player);
+    drop(connection.artwork);
+    drop(connection.visualizer);
+
+    loop {
+        let snapshot = applied.borrow_and_update().clone();
+        println!("{:?}", snapshot.metadata);
+        if applied.changed().await.is_err() {
+            break;
+        }
+    }
+}
+```
+
+Raw `Message::ServerState` messages on `Connection.messages` remain available
+for diagnostics and may describe a future update; receipt is not application.
+Drop the raw receiver if it is unused, or keep draining it for other protocol
+messages your application needs. The examples `server_initiated_metadata`,
+`controller_only`, and `minimal_test` display applied watches and consume
+non-state messages separately; the managed metadata example still feeds group
+playback changes into the manager's last-played policy.
+
 ## Architecture
 
 See [docs/rust-thoughts.md](docs/rust-thoughts.md) for detailed architecture and implementation notes.
